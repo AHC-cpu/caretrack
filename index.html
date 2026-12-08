@@ -138,6 +138,7 @@ tr.click{cursor:pointer}tr.click:hover td{background:#f6f9fc}
     <nav id="nav" hidden>
       <button data-tab="complaints" class="active">Complaints</button>
       <button data-tab="cases">Courier Cases</button>
+      <button data-tab="status">Status Check</button>
       <button data-tab="orders">Order Lookup</button>
       <button data-tab="templates">Reply Templates</button>
       <button data-tab="dashboard">Dashboard</button>
@@ -189,6 +190,35 @@ tr.click{cursor:pointer}tr.click:hover td{background:#f6f9fc}
     </div>
     <div class="linkchips" id="ccSheetLinks" style="margin-bottom:10px"></div>
     <div class="tablewrap" id="ccTable"></div>
+  </section>
+
+  <!-- STATUS CHECK -->
+  <section class="tab" id="tab-status">
+    <div class="kpis" id="scKpis"></div>
+    <div class="card" style="margin-bottom:12px">
+      <h3>Add more orders (optional)</h3>
+      <div class="body">
+        <div class="small muted" style="margin-bottom:6px">Paste order numbers, one per line or separated by commas or spaces. They stay in this list only until you close or refresh the page.</div>
+        <textarea class="inp" id="scPaste" style="width:100%;min-height:60px;resize:vertical" placeholder="Z6841, Z6850, #Z6902"></textarea>
+        <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center">
+          <button class="btn primary" onclick="scAddPasted()">Add orders</button>
+          <button class="btn" onclick="scClearPasted()">Clear added orders</button>
+          <span id="scPasteMsg" class="small"></span>
+        </div>
+      </div>
+    </div>
+    <div class="toolbar">
+      <select class="inp" id="scSource" onchange="renderStatus()">
+        <option value="all">Open tickets + added orders</option>
+        <option value="tickets">Open tickets only</option>
+        <option value="added">Added orders only</option>
+      </select>
+      <select class="inp" id="scCourier" onchange="renderStatus()"></select>
+      <select class="inp" id="scIssue" onchange="renderStatus()"></select>
+      <span class="grow"></span>
+      <button class="btn" onclick="scDownloadExcel()">⬇ Download Excel (ticked rows)</button>
+    </div>
+    <div id="scGroups"></div>
   </section>
 
   <!-- ORDERS -->
@@ -312,9 +342,10 @@ const DEFAULT_SETTINGS = [
   ['LAST_COURIER_SYNC','','Written by Apps Script']
 ];
 const DEFAULT_COURIERS = [
-  {Courier:'Ekart',Match_Keywords:'ekart, flipkart',Active:'Yes'},
+  {Courier:'Shadowfax',Match_Keywords:'shadowfax',Active:'Yes'},
   {Courier:'Bigship',Match_Keywords:'bigship',Active:'Yes'},
-  {Courier:'Shiprocket',Match_Keywords:'shiprocket',Active:'Yes'}
+  {Courier:'Ekart',Match_Keywords:'ekart, flipkart',Active:'Yes'},
+  {Courier:'Shiprocket',Match_Keywords:'shiprocket',Active:'No'}
 ];
 const DEFAULT_TEMPLATES = [
  ['Acknowledge complaint','All','English',"Hi {{name}}, thank you for reaching out to {{store}}. We've noted your concern about order {{order_no}} under reference {{ticket_id}}. We'll check and get back to you within 24 hours.\n\n{{signature}}"],
@@ -544,7 +575,18 @@ async function seedDefaults(){
   const haveKeys = new Set((S.data.Settings||[]).map(r=>r.Key));
   const addS = DEFAULT_SETTINGS.filter(s => !haveKeys.has(s[0])).map(s => ({Key:s[0], Value:s[1], Notes:s[2]}));
   if(addS.length){ await appendRecords('Settings', addS); reload.push('Settings'); }
-  if(!(S.data.Couriers||[]).length){ await appendRecords('Couriers', DEFAULT_COURIERS); reload.push('Couriers'); }
+  const freshCouriers = !(S.data.Couriers||[]).length;
+  if(freshCouriers){ await appendRecords('Couriers', DEFAULT_COURIERS); reload.push('Couriers'); }
+  if(!haveKeys.has('COURIER_UPDATE_SHADOWFAX')){
+    if(!freshCouriers){
+      if(!(S.data.Couriers||[]).some(c => /^shadowfax$/i.test(c.Courier))){ await appendRecords('Couriers', [{Courier:'Shadowfax', Match_Keywords:'shadowfax', Active:'Yes'}]); }
+      const sr = (S.data.Couriers||[]).find(c => /^shiprocket$/i.test(c.Courier));
+      if(sr && !/^no$/i.test(sr.Active||'')){ sr.Active = 'No'; await saveRecord('Couriers', sr, {force:true}); }
+      reload.push('Couriers');
+    }
+    await appendRecords('Settings', [{Key:'COURIER_UPDATE_SHADOWFAX', Value:'done', Notes:'Shadowfax was added and Shiprocket set inactive once. Delete this row to run it again.'}]);
+    reload.push('Settings');
+  }
   if(!(S.data.Templates||[]).length){
     await appendRecords('Templates', DEFAULT_TEMPLATES.map((t,i) => ({Template_ID:'TPL-'+String(i+1).padStart(3,'0'), Name:t[0], Flow:t[1], Language:t[2], Body:t[3]})));
     reload.push('Templates');
@@ -577,9 +619,9 @@ document.querySelectorAll('#nav button').forEach(b => b.onclick = () => {
 function renderAll(){
   const ls = setting('LAST_ORDER_SYNC','');
   $('syncChip').textContent = ls ? `Orders synced ${ageLabel(hoursSince(ls))} ago` : 'Orders synced: never';
-  renderComplaints(); renderCases(); renderOrders(); renderTemplates(); renderDashboard(); renderSettings();
+  renderComplaints(); renderCases(); renderStatus(); renderOrders(); renderTemplates(); renderDashboard(); renderSettings();
 }
-function couriersList(){ return (S.data.Couriers||[]).filter(c=>c.Courier).map(c=>c.Courier); }
+function couriersList(){ return (S.data.Couriers||[]).filter(c=>c.Courier && !/^no$/i.test(c.Active||'')).map(c=>c.Courier); }
 function fillFilters(){
   const keep = id => $(id).value;
   const set = (id, html) => { const v = keep(id); $(id).innerHTML = html; if(v!==undefined && [...$(id).options].some(o=>o.value===v)) $(id).value = v; };
@@ -1568,7 +1610,7 @@ function renderDashboard(){
 /* ================= SETTINGS ================= */
 function renderSettings(){
   if(!S.booted) return;
-  const rows = (S.data.Settings||[]).filter(r => !/^(LAST_|TEMPLATE_PACK)/.test(r.Key));
+  const rows = (S.data.Settings||[]).filter(r => !/^(LAST_|TEMPLATE_PACK|COURIER_UPDATE)/.test(r.Key));
   $('setForm').innerHTML = rows.map(r => `<div class="f" style="margin-bottom:10px"><label>${esc(r.Key.replace(/_/g,' '))}</label><input class="inp" data-skey="${esc(r.Key)}" value="${esc(r.Value)}"><div class="small muted">${esc(r.Notes)}</div></div>`).join('') + `<button class="btn primary" onclick="saveSettings()">Save settings</button>`;
   $('connInfo').innerHTML = `Signed in as <b>${esc(S.email)}</b><br>Google Sheet: <a href="https://docs.google.com/spreadsheets/d/${esc(APP_CONFIG.SHEET_ID)}" target="_blank" rel="noopener">open sheet ↗</a><br>Last Shopify sync: ${esc(setting('LAST_ORDER_SYNC','never'))}<br>Last courier sync: ${esc(setting('LAST_COURIER_SYNC','never'))}<br><br><span class="muted">Shopify orders and courier sheets are synced by the Apps Script inside the Google Sheet every 30 minutes. To sync right away, open the sheet and use the CareTrack menu.</span>`;
   const C = S.data.Couriers || [];
@@ -1612,6 +1654,155 @@ async function saveCourier(){
   try{ if(isNew) await appendRecords('Couriers',[c]); else await saveRecord('Couriers', c); await loadTabs(['Couriers']); fillFilters(); closeModal(); renderAll(); toast('Courier saved'); }
   catch(e){ toast(e.message, true); }
   busy(false);
+}
+
+/* ================= STATUS CHECK ================= */
+S.scAdded = []; S.scUnchecked = new Set();
+function scParse(text){ return [...new Set(String(text||'').split(/[\s,;]+/).map(x=>x.trim()).filter(Boolean))]; }
+function scAddPasted(){
+  const list = scParse($('scPaste').value);
+  if(!list.length){ $('scPasteMsg').innerHTML = '<span class="muted">Nothing to add.</span>'; return; }
+  const have = new Set(S.scAdded.map(normOrder));
+  let added = 0; const missing = [];
+  list.forEach(no => { const n = normOrder(no); if(!n || have.has(n)) return; have.add(n); S.scAdded.push(no); added++; if(!findOrder(no)) missing.push(no); });
+  $('scPaste').value = '';
+  $('scPasteMsg').innerHTML = `<span class="pill p-green">${added} added</span>` + (missing.length ? ` <span class="pill p-red">${missing.length} not found in synced orders: ${esc(missing.join(', '))}</span>` : '');
+  if($('scSource').value==='tickets') $('scSource').value = 'all';
+  renderStatus();
+}
+function scClearPasted(){ S.scAdded = []; $('scPasteMsg').innerHTML = ''; renderStatus(); }
+function scLastReply(ticketIds){
+  const cs = (S.data.Courier_Cases||[]).filter(c => ticketIds.includes(c.Ticket_ID) && (c.Courier_Status || c.Courier_Update))
+    .sort((a,b) => (a.Courier_Updated_On||'') < (b.Courier_Updated_On||'') ? 1 : -1);
+  if(!cs.length) return '';
+  const c = cs[0];
+  return `${c.Courier_Status||''} ${c.Courier_Update||''}`.trim() + (c.Courier_Updated_On ? ` (${c.Courier_Updated_On.slice(0,10)})` : '');
+}
+function scBuildRows(){
+  const src = $('scSource').value || 'all';
+  const rows = [], byKey = {};
+  const make = (key, orderNo, o, t) => {
+    const r = {key, orderNo: o ? o.Order_No : String(orderNo).trim(), ticketIds: t ? [t.Ticket_ID] : [], fromTicket: !!t,
+      customer: (t && t.Customer_Name) || (o && o.Customer_Name) || '', city: (o && o.City) || '', pincode: (o && o.Pincode) || '',
+      issue: t ? t.Issue_Type : '', awb: (t && t.AWB) || (o && o.AWB) || '', track: (o && o.Tracking_URL) || '',
+      shippedDays: o && o.Shipped_On ? dayDiff(o.Shipped_On, nowStr()) : null, found: !!o || !!(t && (t.AWB || t.Courier))};
+    r.courier = (t && t.Courier) || matchCourier(o) || (r.found ? 'Courier not set' : 'Not found in synced orders');
+    byKey[key] = r; rows.push(r);
+  };
+  if(src!=='added') (S.data.Tickets||[]).filter(t => t.Status!=='Closed').forEach(t => {
+    const n = normOrder(t.Order_No), key = n;
+    if(!n) return;   // tickets without an order number have nothing to track
+    if(byKey[key]){ byKey[key].ticketIds.push(t.Ticket_ID); return; }
+    make(key, t.Order_No, findOrder(t.Order_No), t);
+  });
+  if(src!=='tickets') S.scAdded.forEach(no => { const n = normOrder(no); if(!n || byKey[n]) return; make(n, no, findOrder(no), null); });
+  rows.forEach(r => r.lastReply = scLastReply(r.ticketIds));
+  return rows;
+}
+function scSelected(rows){ return rows.filter(r => !S.scUnchecked.has(r.key)); }
+function scGroupsOf(rows){
+  const g = {}; rows.forEach(r => (g[r.courier] = g[r.courier] || []).push(r));
+  const tail = n => /^(Courier not set|Not found in synced orders)$/.test(n) ? 1 : 0;
+  return Object.entries(g).sort((a,b) => tail(a[0])-tail(b[0]) || b[1].length-a[1].length);
+}
+function renderStatus(){
+  if(!S.booted) return;
+  const all = scBuildRows();
+  const keepC = $('scCourier').value, keepI = $('scIssue').value;
+  const cNames = [...new Set(all.map(r=>r.courier))];
+  $('scCourier').innerHTML = `<option value="">All couriers</option>` + cNames.map(c=>`<option${c===keepC?' selected':''}>${esc(c)}</option>`).join('');
+  $('scIssue').innerHTML = `<option value="">All issue types</option>` + ISSUES.concat(['(added order, no ticket)']).map(i=>`<option${i===keepI?' selected':''}>${esc(i)}</option>`).join('');
+  const fc = $('scCourier').value, fi = $('scIssue').value;
+  const rows = all.filter(r => (!fc || r.courier===fc) && (!fi || (fi==='(added order, no ticket)' ? !r.fromTicket : r.issue===fi)));
+  S.scRows = rows;
+  const sel = scSelected(rows);
+  $('scKpis').innerHTML = [
+    ['Orders in list', rows.length, ''],
+    ['Ticked to send', sel.length, ''],
+    ['Missing AWB', rows.filter(r=>!r.awb).length, rows.some(r=>!r.awb)?'amber':''],
+    ['Added by paste', S.scAdded.length, '']
+  ].map(k=>`<div class="kpi ${k[2]}"><div class="l">${esc(k[0])}</div><div class="v">${esc(k[1])}</div></div>`).join('');
+  if(!rows.length){ $('scGroups').innerHTML = `<div class="empty">${all.length ? 'No orders match these filters.' : 'No open tickets right now. Paste order numbers above to build a status list.'}</div>`; return; }
+  $('scGroups').innerHTML = scGroupsOf(rows).map(([courier, list], gi) => {
+    const cr = courierRec(courier), selN = scSelected(list).length, allOn = selN===list.length;
+    const special = /^(Courier not set|Not found in synced orders)$/.test(courier);
+    return `<div class="card" style="margin-bottom:12px">
+      <h3 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${esc(courier)} <span class="pill ${special?'p-red':'p-blue'}">${selN} of ${list.length} ticked</span>
+        <span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn sm" onclick="scCopyAwbs(${gi})">Copy AWBs</button>
+          <button class="btn sm" onclick="scCopyTable(${gi})">Copy as table</button>
+          ${special ? '' : `<button class="btn sm primary" ${cr && cr.Email ? '' : 'disabled title="Add this courier\'s email in Settings first"'} onclick="scEmail(${gi})">Email courier</button>`}
+        </span></h3>
+      <div class="body" style="padding:0;overflow:auto"><table><thead><tr>
+        <th><input type="checkbox" ${allOn?'checked':''} onchange="scToggleGroup(${gi}, this.checked)" title="Tick / untick all"></th>
+        <th>Order</th><th>Ticket</th><th>Customer</th><th>City / Pincode</th><th>Issue</th><th>AWB</th><th>Shipped</th><th>Last courier reply</th></tr></thead><tbody>
+        ${list.map(r => `<tr>
+          <td><input type="checkbox" ${S.scUnchecked.has(r.key)?'':'checked'} onchange="scToggle('${esc(r.key)}', this.checked)"></td>
+          <td class="b nowrap">${esc(r.orderNo)}${r.found?'':' <span class="pill p-red">not found</span>'}</td>
+          <td class="nowrap">${r.ticketIds.length ? r.ticketIds.map(id=>`<a href="#" onclick="openTicket('${esc(id)}');return false">${esc(id)}</a>`).join(', ') : '<span class="muted small">added</span>'}</td>
+          <td>${esc(r.customer)}</td>
+          <td>${esc(r.city)}<div class="muted small">${esc(r.pincode)}</div></td>
+          <td>${r.issue ? issuePill(r.issue) : '<span class="muted small">status check</span>'}</td>
+          <td class="nowrap">${r.awb ? (r.track ? `<a href="${esc(r.track)}" target="_blank" rel="noopener">${esc(r.awb)}</a>` : esc(r.awb)) : '<span class="pill p-amber">no AWB</span>'}</td>
+          <td class="nowrap">${r.shippedDays!=null ? `${r.shippedDays} day(s) ago` : '<span class="muted">—</span>'}</td>
+          <td class="clip" title="${esc(r.lastReply)}">${r.lastReply ? esc(r.lastReply) : '<span class="muted">—</span>'}</td>
+        </tr>`).join('')}
+      </tbody></table></div></div>`;
+  }).join('');
+}
+function scToggle(key, on){ on ? S.scUnchecked.delete(key) : S.scUnchecked.add(key); renderStatus(); }
+function scToggleGroup(gi, on){ const g = scGroupsOf(S.scRows||[])[gi]; if(!g) return; g[1].forEach(r => on ? S.scUnchecked.delete(r.key) : S.scUnchecked.add(r.key)); renderStatus(); }
+function scGroupSel(gi){ const g = scGroupsOf(S.scRows||[])[gi]; return g ? {courier:g[0], rows:scSelected(g[1])} : {courier:'', rows:[]}; }
+function scIssueText(r){ return r.issue || 'Status check'; }
+function scTableText(rows){
+  return ['AWB\tOrder No\tCustomer\tCity\tPincode\tIssue'].concat(rows.map(r => [r.awb, r.orderNo, r.customer, r.city, r.pincode, scIssueText(r)].map(v => String(v||'').replace(/[\t\n]+/g,' ')).join('\t'))).join('\n');
+}
+function scClip(text, okMsg){
+  const fallback = () => { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); try{ document.execCommand('copy'); toast(okMsg); }catch(_){ toast('Could not copy. Select and copy by hand.', true); } ta.remove(); };
+  if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => toast(okMsg), fallback); else fallback();
+}
+function scCopyAwbs(gi){
+  const {courier, rows} = scGroupSel(gi);
+  const awbs = rows.filter(r => r.awb).map(r => r.awb);
+  if(!awbs.length){ toast('No ticked rows with an AWB in this group', true); return; }
+  const skipped = rows.length - awbs.length;
+  scClip(awbs.join('\n'), `${awbs.length} ${courier} AWB(s) copied` + (skipped ? `. ${skipped} without AWB skipped.` : ''));
+}
+function scCopyTable(gi){
+  const {courier, rows} = scGroupSel(gi);
+  if(!rows.length){ toast('No ticked rows in this group', true); return; }
+  scClip(scTableText(rows), `${rows.length} ${courier} row(s) copied. Paste into Excel, Sheets or email.`);
+}
+function scEmail(gi){
+  const {courier, rows} = scGroupSel(gi);
+  const cr = courierRec(courier);
+  if(!cr || !cr.Email){ toast(`Add ${courier}'s email in Settings → Courier partners first`, true); return; }
+  if(!rows.length){ toast('No ticked rows in this group', true); return; }
+  const lines = rows.map((r,i) => `${i+1}. AWB ${r.awb||'(no AWB)'} | Order ${r.orderNo} | ${r.customer||'-'} | ${r.city||'-'} ${r.pincode||''} | ${scIssueText(r)}`);
+  const store = setting('STORE_NAME','Zikku');
+  const subject = `${store}: status needed for ${rows.length} shipment${rows.length>1?'s':''}`;
+  const head = `Hi ${cr.Contact_Person ? cr.Contact_Person.split(' ')[0] : 'team'},\n\nPlease share the current status of the shipments below and the expected delivery date for each.\n\n`;
+  const tail = `\n\nThanks,\n${setting('SIGNATURE','Team Zikku')}`;
+  let body = head + lines.join('\n') + tail;
+  let note = '';
+  if(body.length > 6000){
+    scClip(scTableText(rows), 'List is long, so the table was copied');
+    body = head + `(${rows.length} shipments. The full table is copied to your clipboard. Paste it here.)\n` + tail;
+    note = ' The table is on your clipboard: paste it into the email.';
+  }
+  window.open(`https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(cr.Email)}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`, '_blank');
+  if(note) toast('Gmail opened.' + note);
+}
+function scDownloadExcel(){
+  if(typeof XLSX==='undefined'){ toast('Excel library did not load. Check your internet connection.', true); return; }
+  const groups = scGroupsOf(S.scRows||[]).map(([c, list]) => [c, scSelected(list)]).filter(g => g[1].length);
+  if(!groups.length){ toast('No ticked rows to download', true); return; }
+  const wb = XLSX.utils.book_new(), used = new Set();
+  groups.forEach(([c, list]) => {
+    let name = c.replace(/[\\\/?*\[\]:]/g,' ').slice(0,31) || 'Sheet'; while(used.has(name)) name = name.slice(0,28)+'_'+used.size; used.add(name);
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(list.map(r => ({'AWB':r.awb,'Order No':r.orderNo,'Customer':r.customer,'City':r.city,'Pincode':r.pincode,'Issue':scIssueText(r),'Shipped (days ago)':r.shippedDays==null?'':r.shippedDays,'Tracking link':r.track,'Ticket':r.ticketIds.join(', ')}))), name);
+  });
+  XLSX.writeFile(wb, `${setting('STORE_NAME','Zikku')}_status_check_${today()}.xlsx`);
 }
 
 /* ================= MODAL ================= */
